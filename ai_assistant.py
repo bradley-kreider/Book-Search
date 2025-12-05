@@ -1,6 +1,7 @@
 import os
 import google.generativeai as genai
-from typing import List, Dict
+import requests
+from typing import List, Dict, Optional
 
 
 class AIBookAssistant:
@@ -9,6 +10,65 @@ class AIBookAssistant:
     def __init__(self, api_key: str):
         genai.configure(api_key=api_key)
         self.model = genai.GenerativeModel('gemini-flash-latest')
+        self.openlibrary_base = "https://openlibrary.org"
+
+    def _fetch_book_cover(self, title: str, author: str) -> Optional[str]:
+        """
+        Fetch book cover image URL from Open Library or Google Books API
+
+        Args:
+            title: Book title
+            author: Book author
+
+        Returns:
+            Cover URL if found, None otherwise
+        """
+        # Try Open Library first
+        try:
+            search_url = f"{self.openlibrary_base}/search.json"
+            params = {
+                "title": title,
+                "author": author,
+                "limit": 1,
+                "fields": "cover_i"
+            }
+
+            response = requests.get(search_url, params=params, timeout=5)
+            response.raise_for_status()
+            data = response.json()
+
+            if data.get("docs") and len(data["docs"]) > 0:
+                cover_id = data["docs"][0].get("cover_i")
+                if cover_id:
+                    return f"https://covers.openlibrary.org/b/id/{cover_id}-M.jpg"
+        except Exception as e:
+            print(f"Open Library error for {title}: {e}")
+
+        # Try Google Books API as fallback
+        try:
+            google_books_url = "https://www.googleapis.com/books/v1/volumes"
+            params = {
+                "q": f"intitle:{title}+inauthor:{author}",
+                "maxResults": 1
+            }
+
+            response = requests.get(google_books_url, params=params, timeout=5)
+            response.raise_for_status()
+            data = response.json()
+
+            if data.get("items") and len(data["items"]) > 0:
+                volume_info = data["items"][0].get("volumeInfo", {})
+                image_links = volume_info.get("imageLinks", {})
+                # Try to get the highest quality image available
+                cover_url = (image_links.get("large") or
+                           image_links.get("medium") or
+                           image_links.get("thumbnail"))
+                if cover_url:
+                    return cover_url
+        except Exception as e:
+            print(f"Google Books error for {title}: {e}")
+
+        return None
 
     def enhance_search_query(self, user_query: str) -> str:
         """
@@ -34,48 +94,97 @@ Return ONLY the optimized search terms, nothing else."""
             print(f"Error enhancing query: {e}")
             return user_query
 
-    def get_book_recommendations(self, books: List[Dict], user_query: str) -> str:
+    def get_book_recommendations(self, books: List[Dict], user_query: str) -> List[Dict]:
         """
-        Get AI-powered recommendations based on search results
+        Get AI-powered book recommendations based on user query
 
         Args:
-            books: List of book dictionaries from search results
+            books: List of book dictionaries from search results (for context)
             user_query: Original user query
 
         Returns:
-            AI-generated recommendations and insights
+            List of AI-recommended books in the same format as BookSearcher results
         """
-        if not books:
-            return "No books found to analyze."
-
         try:
-            books_summary = []
-            for i, book in enumerate(books[:10], 1):
-                authors = ", ".join(book.get("authors", ["Unknown"]))
-                subjects = ", ".join(book.get("subjects", [])[:3])
-                books_summary.append(
-                    f"{i}. {book['title']} by {authors} ({book['year']}) - Subjects: {subjects}"
-                )
+            # Build context from existing search results
+            context_text = ""
+            if books:
+                books_summary = [f"- {book['title']} by {', '.join(book.get('authors', ['Unknown']))}"
+                                for book in books[:5]]
+                context_text = "\n\nCurrent search results include:\n" + "\n".join(books_summary)
 
-            books_text = "\n".join(books_summary)
+            prompt = f"""You are a knowledgeable librarian. A user is searching for: "{user_query}"
+{context_text}
 
-            prompt = f"""You are a knowledgeable book advisor. A user searched for: "{user_query}"
+Based on this query, suggest 3-5 excellent book recommendations. For each book provide:
+- Title (exact title)
+- Author name(s)
+- Publication year (approximate if unsure)
+- Brief description or reason for recommendation (1-2 sentences)
 
-Here are the top search results:
-{books_text}
+Format your response EXACTLY as follows for each book:
+TITLE: [book title]
+AUTHOR: [author name]
+YEAR: [year]
+DESCRIPTION: [why you recommend this book]
+---
 
-Provide:
-1. A brief analysis of these results (2-3 sentences)
-2. Top 3 specific book recommendations from the list with reasons why
-3. One suggestion for related topics or genres they might enjoy
-
-Keep it concise and helpful."""
+Provide books that match the user's interest, including both popular and hidden gem recommendations."""
 
             response = self.model.generate_content(prompt)
-            return response.text.strip()
+            text = response.text.strip()
+
+            # Parse AI response into structured book format
+            ai_books = []
+            book_entries = text.split("---")
+
+            for entry in book_entries:
+                if not entry.strip():
+                    continue
+
+                title = None
+                authors = []
+                year = "N/A"
+                description = ""
+
+                for line in entry.strip().split("\n"):
+                    line = line.strip()
+                    if line.startswith("TITLE:"):
+                        title = line.replace("TITLE:", "").strip()
+                    elif line.startswith("AUTHOR:"):
+                        author_text = line.replace("AUTHOR:", "").strip()
+                        authors = [a.strip() for a in author_text.split(",")]
+                    elif line.startswith("YEAR:"):
+                        year_text = line.replace("YEAR:", "").strip()
+                        try:
+                            year = int(year_text)
+                        except:
+                            year = year_text
+                    elif line.startswith("DESCRIPTION:"):
+                        description = line.replace("DESCRIPTION:", "").strip()
+
+                if title and authors:
+                    # Fetch cover image URL for this book
+                    cover_url = self._fetch_book_cover(title, authors[0])
+
+                    ai_books.append({
+                        "title": title,
+                        "authors": authors,
+                        "year": year,
+                        "isbn": "N/A",
+                        "subjects": ["AI Recommendation"],
+                        "cover_id": None,
+                        "cover_url": cover_url,  # Direct URL for AI recommendations
+                        "key": "",
+                        "ai_recommended": True,
+                        "ai_description": description
+                    })
+
+            return ai_books
+
         except Exception as e:
             print(f"Error getting recommendations: {e}")
-            return "Unable to generate recommendations at this time."
+            return []
 
     def answer_book_question(self, question: str, context_books: List[Dict] = None) -> str:
         """

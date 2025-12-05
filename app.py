@@ -18,7 +18,9 @@ st.set_page_config(
 if "search_results" not in st.session_state:
     st.session_state.search_results = []
 if "ai_recommendations" not in st.session_state:
-    st.session_state.ai_recommendations = ""
+    st.session_state.ai_recommendations = []
+if "last_search_query" not in st.session_state:
+    st.session_state.last_search_query = ""
 
 
 def initialize_services():
@@ -38,13 +40,22 @@ def display_book(book: dict, searcher: BookSearcher):
     col1, col2 = st.columns([1, 3])
 
     with col1:
-        cover_url = searcher.get_cover_url(book.get("cover_id"))
-        if cover_url:
-            st.image(cover_url, width=150)
+        # Check if this is an AI recommendation with a direct cover URL
+        if book.get("cover_url"):
+            st.image(book["cover_url"], width=150)
         else:
-            st.write("No cover available")
+            # Use Open Library cover for regular search results
+            cover_url = searcher.get_cover_url(book.get("cover_id"))
+            if cover_url:
+                st.image(cover_url, width=150)
+            else:
+                st.write("No cover available")
 
     with col2:
+        # Add AI recommendation badge if applicable
+        if book.get("ai_recommended"):
+            st.markdown("🤖 **AI Recommended**")
+
         st.subheader(book["title"])
         authors = ", ".join(book.get("authors", ["Unknown"]))
         st.write(f"**Author(s):** {authors}")
@@ -56,6 +67,10 @@ def display_book(book: dict, searcher: BookSearcher):
 
         if book.get("isbn") != "N/A":
             st.write(f"**ISBN:** {book['isbn']}")
+
+        # Display AI recommendation description if available
+        if book.get("ai_description"):
+            st.info(f"💡 {book['ai_description']}")
 
 
 def main():
@@ -84,60 +99,60 @@ def main():
     # Main search interface
     search_query = st.text_input(
         "What are you looking for?",
-        placeholder="e.g., 'science fiction about space', 'books by Agatha Christie', 'mystery novels'"
+        placeholder="e.g., 'science fiction about space', 'books by Agatha Christie', 'mystery novels'",
+        key="search_input"
     )
 
-    col1, col2 = st.columns([1, 4])
+    col1, col2 = st.columns([1, 3])
     with col1:
         search_button = st.button("Search Books", type="primary", use_container_width=True)
     with col2:
-        enhance_query = st.checkbox("Use AI to enhance my query", value=False)
+        use_ai_recommendations = st.checkbox("Include AI book recommendations", value=True)
 
-    if search_button and search_query:
+    # Detect if Enter was pressed (query changed) or button was clicked
+    query_changed = search_query != st.session_state.last_search_query and search_query != ""
+    should_search = search_button or query_changed
+
+    if should_search and search_query:
+        # Update last search query
+        st.session_state.last_search_query = search_query
         with st.spinner("Searching for books..."):
-            # Optionally enhance query with AI
-            enhanced_query = search_query
-            if enhance_query:
-                with st.spinner("Enhancing search query with AI..."):
-                    enhanced_query = ai_assistant.enhance_search_query(search_query)
-                    if enhanced_query != search_query:
-                        st.info(f"Enhanced query: {enhanced_query}")
-
             # Search based on type
             if search_type == "Author":
-                results = book_searcher.search_by_author(enhanced_query, limit=num_results)
+                results = book_searcher.search_by_author(search_query, limit=num_results)
             elif search_type == "Subject/Genre":
-                results = book_searcher.search_by_subject(enhanced_query, limit=num_results)
+                results = book_searcher.search_by_subject(search_query, limit=num_results)
             else:
-                results = book_searcher.search_books(enhanced_query, limit=num_results)
+                results = book_searcher.search_books(search_query, limit=num_results)
 
             st.session_state.search_results = results
 
-            # Get AI recommendations
-            if results:
-                with st.spinner("Getting AI recommendations..."):
+            # Get AI recommendations if enabled
+            if use_ai_recommendations and results:
+                with st.spinner("Getting AI book recommendations..."):
                     st.session_state.ai_recommendations = ai_assistant.get_book_recommendations(
                         results, search_query
                     )
+            else:
+                st.session_state.ai_recommendations = []
 
     # Display results
     if st.session_state.search_results:
         st.markdown("---")
-        st.header(f"Found {len(st.session_state.search_results)} books")
 
-        # Display AI recommendations first
+        # Merge AI recommendations with regular results
+        all_books = []
         if st.session_state.ai_recommendations:
-            with st.expander("\U0001F916 AI Recommendations & Insights", expanded=True):
-                st.markdown(st.session_state.ai_recommendations)
+            all_books.extend(st.session_state.ai_recommendations)
+        all_books.extend(st.session_state.search_results)
 
-        st.markdown("---")
-        st.subheader("Search Results")
+        st.header(f"Found {len(all_books)} books")
 
-        # Display books
-        for i, book in enumerate(st.session_state.search_results):
+        # Display all books (AI recommendations appear first)
+        for i, book in enumerate(all_books):
             with st.container():
                 display_book(book, book_searcher)
-                if i < len(st.session_state.search_results) - 1:
+                if i < len(all_books) - 1:
                     st.markdown("---")
 
     elif search_button:
